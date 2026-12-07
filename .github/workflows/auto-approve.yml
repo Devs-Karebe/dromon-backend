@@ -1,0 +1,155 @@
+name: Auto-Approve PR
+
+on:
+  pull_request:
+    types: [opened, edited, synchronize, reopened]
+    branches: [develop]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  auto-approve:
+    name: Auto-Approve Eligible PRs
+    runs-on: ubuntu-latest
+    # Only run for PRs targeting develop, not from forks
+    if: |
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.base_ref == 'develop'
+    
+    permissions:
+      pull-requests: write
+      contents: read
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Check for sensitive changes
+        id: sensitive-check
+        run: |
+          SENSITIVE_PATTERNS=(
+            ".github/workflows/"
+            "src/main/resources/application-prod.properties"
+            "docker-compose.yaml"
+            "Dockerfile"
+            "pom.xml"
+            "src/main/java/dromon/api/backend/core/security/"
+            "src/main/java/dromon/api/backend/core/jwt/"
+          )
+          
+          CHANGED_FILES=$(git diff --name-only origin/${{ github.base_ref }}..${{ github.head_ref }})
+          HAS_SENSITIVE=false
+          
+          for pattern in "${SENSITIVE_PATTERNS[@]}"; do
+            if echo "$CHANGED_FILES" | grep -q "$pattern"; then
+              echo "::notice::Sensitive file changed: $pattern - skipping auto-approve"
+              HAS_SENSITIVE=true
+            fi
+          done
+          
+          if [ "$HAS_SENSITIVE" = true ]; then
+            echo "has_sensitive=true" >> $GITHUB_OUTPUT
+            echo "Skipping auto-approve due to sensitive changes"
+            exit 1
+          else
+            echo "has_sensitive=false" >> $GITHUB_OUTPUT
+          fi
+
+      - name: Check required status checks
+        id: status-checks
+        run: |
+          # Wait for required checks to complete
+          echo "Waiting for required status checks..."
+          
+          REQUIRED_CHECKS=(
+            "PR Validation"
+            "Build and Test"
+            "Validate Docker Configuration"
+            "Build and Test Docker Image"
+          )
+          
+          for check in "${REQUIRED_CHECKS[@]}"; do
+            echo "Checking: $check"
+            gh api \
+              repos/${{ github.repository }}/commits/${{ github.event.pull_request.head.sha }}/status \
+              --jq '.statuses[] | select(.context == "'"$check"'") | .state' | grep -q "success"
+            
+            if [ $? -ne 0 ]; then
+              echo "::notice::Required check not passed: $check"
+              exit 1
+            fi
+          done
+          
+          echo "✓ All required checks passed"
+        env:
+          GH_TOKEN: ${{ github.token }}
+
+      - name: Verify commit SHA
+        id: verify-sha
+        run: |
+          PR_SHA="${{ github.event.pull_request.head.sha }}"
+          LATEST_SHA=$(git rev-parse origin/${{ github.head_ref }})
+          
+          if [ "$PR_SHA" != "$LATEST_SHA" ]; then
+            echo "::notice::PR SHA ($PR_SHA) differs from latest branch SHA ($LATEST_SHA)"
+            exit 1
+          fi
+          
+          echo "✓ Commit SHA verified: $PR_SHA"
+
+      - name: Check auto-merge enabled
+        id: auto-merge-check
+        run: |
+          # Check if repository allows auto-merge
+          AUTO_MERGE_ENABLED=$(gh api \
+            repos/${{ github.repository }} \
+            --jq '.allow_auto_merge')
+          
+          if [ "$AUTO_MERGE_ENABLED" != "true" ]; then
+            echo "::notice::Auto-merge is not enabled in repository settings"
+            echo "auto_merge_enabled=false" >> $GITHUB_OUTPUT
+          else
+            echo "auto_merge_enabled=true" >> $GITHUB_OUTPUT
+          fi
+        env:
+          GH_TOKEN: ${{ github.token }}
+
+      - name: Approve PR
+        if: steps.sensitive-check.outputs.has_sensitive == 'false'
+        run: |
+          echo "Approving PR #${{ github.event.pull_request.number }}"
+          
+          gh pr review ${{ github.event.pull_request.number }} \
+            --approve \
+            --body "Auto-approved by CI/CD pipeline. All required checks passed."
+        env:
+          GH_TOKEN: ${{ github.token }}
+
+      - name: Enable auto-merge
+        if: |
+          steps.sensitive-check.outputs.has_sensitive == 'false' &&
+          steps.auto-merge-check.outputs.auto_merge_enabled == 'true'
+        run: |
+          echo "Enabling auto-merge for PR #${{ github.event.pull_request.number }}"
+          
+          gh pr merge ${{ github.event.pull_request.number }} \
+            --auto \
+            --merge \
+            --subject "Auto-merge: ${{ github.event.pull_request.title }}"
+        env:
+          GH_TOKEN: ${{ github.token }}
+
+      - name: Summary
+        run: |
+          echo "## Auto-Approve Summary" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "- ✅ PR is not from a fork" >> $GITHUB_STEP_SUMMARY
+          echo "- ✅ PR targets develop branch" >> $GITHUB_STEP_SUMMARY
+          echo "- ✅ No sensitive changes detected" >> $GITHUB_STEP_SUMMARY
+          echo "- ✅ All required checks passed" >> $GITHUB_STEP_SUMMARY
+          echo "- ✅ Commit SHA verified" >> $GITHUB_STEP_SUMMARY
+          echo "- 🔄 Auto-merge: ${{ steps.auto-merge-check.outputs.auto_merge_enabled }}" >> $GITHUB_STEP_SUMMARY

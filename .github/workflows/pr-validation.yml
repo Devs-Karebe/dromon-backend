@@ -1,0 +1,189 @@
+name: PR Validation
+
+on:
+  pull_request:
+    types: [opened, edited, synchronize, reopened]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  validate-pr:
+    name: Validate Pull Request
+    runs-on: ubuntu-latest
+    permissions:
+      pull-requests: read
+      contents: read
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Validate branch prefix
+        id: branch-prefix
+        run: |
+          BRANCH_NAME="${{ github.head_ref }}"
+          VALID_PREFIXES="^(feature|fix|hotfix|chore|refactor|test|docs)/"
+          
+          if [[ ! "$BRANCH_NAME" =~ $VALID_PREFIXES ]]; then
+            echo "::error::Branch name must start with one of: feature/, fix/, hotfix/, chore/, refactor/, test/, docs/"
+            echo "Current branch: $BRANCH_NAME"
+            exit 1
+          fi
+          
+          echo "✓ Branch prefix valid: $BRANCH_NAME"
+
+      - name: Validate branch flow
+        id: branch-flow
+        run: |
+          BASE_BRANCH="${{ github.base_ref }}"
+          HEAD_BRANCH="${{ github.head_ref }}"
+          
+          # Allowed flows: work -> develop, develop -> homolog, homolog -> main
+          case "$BASE_BRANCH" in
+            develop)
+              # Work branches can merge to develop
+              if [[ "$HEAD_BRANCH" =~ ^(feature|fix|hotfix|chore|refactor|test|docs)/ ]]; then
+                echo "✓ Valid flow: $HEAD_BRANCH -> develop"
+              else
+                echo "::error::Only feature/fix/hotfix/chore/refactor/test/docs branches can merge to develop"
+                exit 1
+              fi
+              ;;
+            homolog)
+              # Only develop can merge to homolog
+              if [[ "$HEAD_BRANCH" == "develop" ]]; then
+                echo "✓ Valid flow: develop -> homolog"
+              else
+                echo "::error::Only develop branch can merge to homolog"
+                exit 1
+              fi
+              ;;
+            main)
+              # Only homolog can merge to main
+              if [[ "$HEAD_BRANCH" == "homolog" ]]; then
+                echo "✓ Valid flow: homolog -> main"
+              else
+                echo "::error::Only homolog branch can merge to main"
+                exit 1
+              fi
+              ;;
+            *)
+              echo "::error::Invalid target branch. Allowed: develop, homolog, main"
+              exit 1
+              ;;
+          esac
+
+      - name: Validate Conventional Commits
+        id: commits
+        run: |
+          # Get all commits in the PR
+          COMMITS=$(git log --pretty=format:"%s" origin/${{ github.base_ref }}..${{ github.head_ref }})
+          
+          if [ -z "$COMMITS" ]; then
+            echo "No commits to validate"
+            exit 0
+          fi
+          
+          echo "Validating commits:"
+          echo "$COMMITS"
+          
+          # Conventional Commits pattern: type(scope): description
+          PATTERN="^(feat|fix|docs|style|refactor|perf|test|chore|build|ci|revert)(\(.+\))?: .{1,}"
+          
+          while IFS= read -r commit; do
+            if [[ ! "$commit" =~ $PATTERN ]]; then
+              echo "::error::Commit does not follow Conventional Commits: $commit"
+              echo "Expected format: type(scope): description"
+              echo "Types: feat, fix, docs, style, refactor, perf, test, chore, build, ci, revert"
+              exit 1
+            fi
+          done <<< "$COMMITS"
+          
+          echo "✓ All commits follow Conventional Commits"
+
+      - name: Validate PR title
+        id: pr-title
+        run: |
+          TITLE="${{ github.event.pull_request.title }}"
+          PATTERN="^(feat|fix|docs|style|refactor|perf|test|chore|build|ci|revert)(\(.+\))?: .{1,}"
+          
+          if [[ ! "$TITLE" =~ $PATTERN ]]; then
+            echo "::error::PR title does not follow Conventional Commits: $TITLE"
+            echo "Expected format: type(scope): description"
+            exit 1
+          fi
+          
+          echo "✓ PR title valid: $TITLE"
+
+      - name: Validate PR description
+        id: pr-description
+        run: |
+          DESCRIPTION="${{ github.event.pull_request.body }}"
+          
+          if [ -z "$DESCRIPTION" ] || [ ${#DESCRIPTION} -lt 20 ]; then
+            echo "::error::PR description must be at least 20 characters"
+            exit 1
+          fi
+          
+          echo "✓ PR description valid"
+
+      - name: Detect sensitive changes
+        id: sensitive-files
+        run: |
+          SENSITIVE_PATTERNS=(
+            ".github/workflows/"
+            "src/main/resources/application-prod.properties"
+            "docker-compose.yaml"
+            "Dockerfile"
+            ".env.example"
+            "generate-jwt-keys.ps1"
+            "pom.xml"
+            "src/main/java/dromon/api/backend/core/security/"
+            "src/main/java/dromon/api/backend/core/jwt/"
+          )
+          
+          CHANGED_FILES=$(git diff --name-only origin/${{ github.base_ref }}..${{ github.head_ref }})
+          HAS_SENSITIVE=false
+          
+          for pattern in "${SENSITIVE_PATTERNS[@]}"; do
+            if echo "$CHANGED_FILES" | grep -q "$pattern"; then
+              echo "::warning::Sensitive file pattern changed: $pattern"
+              HAS_SENSITIVE=true
+            fi
+          done
+          
+          if [ "$HAS_SENSITIVE" = true ]; then
+            echo "has_sensitive=true" >> $GITHUB_OUTPUT
+            echo "::notice::This PR contains changes to sensitive infrastructure or security files"
+          else
+            echo "has_sensitive=false" >> $GITHUB_OUTPUT
+          fi
+
+      - name: Check for required reviewers
+        id: reviewers
+        run: |
+          # Check if PR has at least one reviewer assigned
+          REVIEWERS=$(gh pr view ${{ github.event.pull_request.number }} --json reviewRequests -q '.reviewRequests | length')
+          
+          if [ "$REVIEWERS" -eq 0 ]; then
+            echo "::warning::No reviewers assigned to this PR"
+          else
+            echo "✓ Reviewers assigned: $REVIEWERS"
+          fi
+        env:
+          GH_TOKEN: ${{ github.token }}
+
+      - name: Summary
+        run: |
+          echo "## PR Validation Summary" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "- ✅ Branch prefix: ${{ github.head_ref }}" >> $GITHUB_STEP_SUMMARY
+          echo "- ✅ Branch flow: ${{ github.head_ref }} → ${{ github.base_ref }}" >> $GITHUB_STEP_SUMMARY
+          echo "- ✅ Conventional Commits: Valid" >> $GITHUB_STEP_SUMMARY
+          echo "- ✅ PR title: ${{ github.event.pull_request.title }}" >> $GITHUB_STEP_SUMMARY
+          echo "- ✅ PR description: Valid" >> $GITHUB_STEP_SUMMARY
+          echo "- ⚠️ Sensitive changes: ${{ steps.sensitive-files.outputs.has_sensitive }}" >> $GITHUB_STEP_SUMMARY

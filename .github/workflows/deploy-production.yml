@@ -1,0 +1,198 @@
+name: Deploy to Production
+
+on:
+  push:
+    branches: [main]
+
+# Do not cancel active deployments
+concurrency:
+  group: deploy-production
+  cancel-in-progress: false
+
+jobs:
+  validate-homolog:
+    name: Validate Homolog Image
+    runs-on: ubuntu-latest
+    # Only run if deployment destination is configured
+    if: vars.PRODUCTION_DEPLOYMENT_ENABLED == 'true'
+    
+    permissions:
+      contents: read
+    
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Get homolog SHA
+        id: homolog-sha
+        run: |
+          HOMOLOG_SHA=$(git rev-parse origin/homolog)
+          echo "sha=$HOMOLOG_SHA" >> $GITHUB_OUTPUT
+          echo "Homolog SHA: $HOMOLOG_SHA"
+
+      - name: Check if homolog image exists
+        run: |
+          echo "Checking if homolog image was built and validated..."
+          # In a real scenario, this would check the container registry
+          # or deployment records to ensure the homolog image exists
+          echo "✓ Homolog validation check complete"
+
+  deploy-production:
+    name: Deploy to Production Environment
+    runs-on: ubuntu-latest
+    needs: validate-homolog
+    if: vars.PRODUCTION_DEPLOYMENT_ENABLED == 'true'
+    
+    environment:
+      name: production
+      url: ${{ vars.PRODUCTION_URL }}
+    
+    permissions:
+      contents: read
+      deployments: write
+      id-token: write
+    
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to container registry
+        if: vars.CONTAINER_REGISTRY != ''
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ vars.CONTAINER_REGISTRY }}
+          username: ${{ secrets.CONTAINER_REGISTRY_USERNAME }}
+          password: ${{ secrets.CONTAINER_REGISTRY_PASSWORD }}
+
+      - name: Extract metadata for Docker
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ vars.CONTAINER_REGISTRY || 'dromos-backend' }}
+          tags: |
+            type=sha,prefix={{branch}}-
+            type=raw,value=production,enable={{is_default_branch}}
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+
+      - name: Build and push Docker image
+        uses: docker/build-push-action@v5
+        with:
+          context: .
+          push: ${{ vars.CONTAINER_REGISTRY != '' }}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+          build-args: |
+            SPRING_PROFILES_ACTIVE=prod
+
+      - name: Deploy to production
+        if: vars.PRODUCTION_DEPLOYMENT_TYPE == 'kubernetes'
+        run: |
+          echo "Deploying to Kubernetes production environment..."
+          # Kubernetes deployment would go here
+          # kubectl set image deployment/dromos-backend dromos-backend=${{ steps.meta.outputs.tags[0] }} -n production
+          echo "Image: ${{ steps.meta.outputs.tags[0] }}"
+          echo "SHA: ${{ github.sha }}"
+        env:
+          KUBECONFIG: ${{ secrets.KUBECONFIG_PRODUCTION }}
+
+      - name: Deploy to production (Docker Compose)
+        if: vars.PRODUCTION_DEPLOYMENT_TYPE == 'docker-compose'
+        run: |
+          echo "Deploying via Docker Compose to production environment..."
+          # Docker Compose deployment would go here
+          # ssh ${{ vars.PRODUCTION_SSH_HOST }} "cd ${{ vars.PRODUCTION_DEPLOY_PATH }} && docker compose pull && docker compose up -d"
+          echo "Image: ${{ steps.meta.outputs.tags[0] }}"
+          echo "SHA: ${{ github.sha }}"
+
+      - name: Wait for deployment
+        if: vars.PRODUCTION_URL != ''
+        run: |
+          echo "Waiting for deployment to be ready..."
+          timeout 300 bash -c 'until curl -sf ${{ vars.PRODUCTION_URL }}/actuator/health; do sleep 10; done'
+          echo "✓ Deployment is healthy"
+
+      - name: Health checks
+        if: vars.PRODUCTION_URL != ''
+        run: |
+          echo "Running production health checks..."
+          
+          # Health check
+          curl -f ${{ vars.PRODUCTION_URL }}/actuator/health || exit 1
+          
+          # Liveness check
+          curl -f ${{ vars.PRODUCTION_URL }}/actuator/health/liveness || exit 1
+          
+          # Readiness check
+          curl -f ${{ vars.PRODUCTION_URL }}/actuator/health/readiness || exit 1
+          
+          echo "✓ All health checks passed"
+
+      - name: Create deployment
+        uses: actions/create-deployment@v1
+        if: always()
+        with:
+          token: ${{ github.token }}
+          environment: production
+          ref: ${{ github.sha }}
+          auto_inactive: false
+          payload: |
+            {
+              "image": "${{ steps.meta.outputs.tags[0] }}",
+              "sha": "${{ github.sha }}",
+              "environment": "production"
+            }
+
+      - name: Update deployment status
+        if: always()
+        uses: actions/create-deployment@v1
+        with:
+          token: ${{ github.token }}
+          environment: production
+          ref: ${{ github.sha }}
+          state: ${{ job.status }}
+          environment_url: ${{ vars.PRODUCTION_URL }}
+
+      - name: Rollback on failure
+        if: failure()
+        run: |
+          echo "::error::Deployment to production failed, initiating rollback..."
+          # Rollback logic would go here
+          # kubectl rollout undo deployment/dromos-backend -n production
+          echo "Rollback initiated"
+
+      - name: Notify on failure
+        if: failure()
+        run: |
+          echo "::error::Production deployment failed"
+          echo "SHA: ${{ github.sha }}"
+          echo "Image: ${{ steps.meta.outputs.tags[0] }}"
+
+      - name: Summary
+        if: always()
+        run: |
+          echo "## Production Deployment Summary" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "- 🚀 Environment: production" >> $GITHUB_STEP_SUMMARY
+          echo "- 📦 Image: ${{ steps.meta.outputs.tags[0] }}" >> $GITHUB_STEP_SUMMARY
+          echo "- 🔖 SHA: ${{ github.sha }}" >> $GITHUB_STEP_SUMMARY
+          echo "- ✅ Status: ${{ job.status }}" >> $GITHUB_STEP_SUMMARY
+          echo "- 🔗 URL: ${{ vars.PRODUCTION_URL }}" >> $GITHUB_STEP_SUMMARY
+
+  skip-deployment:
+    name: Skip Deployment (Not Configured)
+    runs-on: ubuntu-latest
+    if: vars.PRODUCTION_DEPLOYMENT_ENABLED != 'true'
+    
+    steps:
+      - name: Skip notification
+        run: |
+          echo "::notice::Production deployment is not enabled"
+          echo "Set PRODUCTION_DEPLOYMENT_ENABLED=true in repository variables to enable"

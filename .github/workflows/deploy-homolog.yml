@@ -1,0 +1,159 @@
+name: Deploy to Homolog
+
+on:
+  push:
+    branches: [homolog]
+
+# Do not cancel active deployments
+concurrency:
+  group: deploy-homolog
+  cancel-in-progress: false
+
+jobs:
+  deploy-homolog:
+    name: Deploy to Homolog Environment
+    runs-on: ubuntu-latest
+    # Only run if deployment destination is configured
+    if: vars.HOMOLOG_DEPLOYMENT_ENABLED == 'true'
+    
+    environment:
+      name: homolog
+      url: ${{ vars.HOMOLOG_URL }}
+    
+    permissions:
+      contents: read
+      deployments: write
+      id-token: write
+    
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to container registry
+        if: vars.CONTAINER_REGISTRY != ''
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ vars.CONTAINER_REGISTRY }}
+          username: ${{ secrets.CONTAINER_REGISTRY_USERNAME }}
+          password: ${{ secrets.CONTAINER_REGISTRY_PASSWORD }}
+
+      - name: Extract metadata for Docker
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ vars.CONTAINER_REGISTRY || 'dromos-backend' }}
+          tags: |
+            type=sha,prefix={{branch}}-
+            type=raw,value=homolog,enable={{is_default_branch}}
+
+      - name: Build and push Docker image
+        uses: docker/build-push-action@v5
+        with:
+          context: .
+          push: ${{ vars.CONTAINER_REGISTRY != '' }}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+          build-args: |
+            SPRING_PROFILES_ACTIVE=prod
+
+      - name: Deploy to homolog
+        if: vars.HOMOLOG_DEPLOYMENT_TYPE == 'kubernetes'
+        run: |
+          echo "Deploying to Kubernetes homolog environment..."
+          # Kubernetes deployment would go here
+          # kubectl set image deployment/dromos-backend dromos-backend=${{ steps.meta.outputs.tags[0] }} -n homolog
+          echo "Image: ${{ steps.meta.outputs.tags[0] }}"
+          echo "SHA: ${{ github.sha }}"
+        env:
+          KUBECONFIG: ${{ secrets.KUBECONFIG_HOMOLOG }}
+
+      - name: Deploy to homolog (Docker Compose)
+        if: vars.HOMOLOG_DEPLOYMENT_TYPE == 'docker-compose'
+        run: |
+          echo "Deploying via Docker Compose to homolog environment..."
+          # Docker Compose deployment would go here
+          # ssh ${{ vars.HOMOLOG_SSH_HOST }} "cd ${{ vars.HOMOLOG_DEPLOY_PATH }} && docker compose pull && docker compose up -d"
+          echo "Image: ${{ steps.meta.outputs.tags[0] }}"
+          echo "SHA: ${{ github.sha }}"
+
+      - name: Wait for deployment
+        if: vars.HOMOLOG_URL != ''
+        run: |
+          echo "Waiting for deployment to be ready..."
+          timeout 300 bash -c 'until curl -sf ${{ vars.HOMOLOG_URL }}/actuator/health; do sleep 10; done'
+          echo "✓ Deployment is healthy"
+
+      - name: Post-deployment validation
+        if: vars.HOMOLOG_URL != ''
+        run: |
+          echo "Running post-deployment validations..."
+          
+          # Health check
+          curl -f ${{ vars.HOMOLOG_URL }}/actuator/health || exit 1
+          
+          # Liveness check
+          curl -f ${{ vars.HOMOLOG_URL }}/actuator/health/liveness || exit 1
+          
+          # Readiness check
+          curl -f ${{ vars.HOMOLOG_URL }}/actuator/health/readiness || exit 1
+          
+          echo "✓ All health checks passed"
+
+      - name: Create deployment
+        uses: actions/create-deployment@v1
+        if: always()
+        with:
+          token: ${{ github.token }}
+          environment: homolog
+          ref: ${{ github.sha }}
+          auto_inactive: false
+          payload: |
+            {
+              "image": "${{ steps.meta.outputs.tags[0] }}",
+              "sha": "${{ github.sha }}",
+              "environment": "homolog"
+            }
+
+      - name: Update deployment status
+        if: always()
+        uses: actions/create-deployment@v1
+        with:
+          token: ${{ github.token }}
+          environment: homolog
+          ref: ${{ github.sha }}
+          state: ${{ job.status }}
+          environment_url: ${{ vars.HOMOLOG_URL }}
+
+      - name: Notify on failure
+        if: failure()
+        run: |
+          echo "::error::Deployment to homolog failed"
+          echo "SHA: ${{ github.sha }}"
+          echo "Image: ${{ steps.meta.outputs.tags[0] }}"
+
+      - name: Summary
+        if: always()
+        run: |
+          echo "## Homolog Deployment Summary" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "- 🚀 Environment: homolog" >> $GITHUB_STEP_SUMMARY
+          echo "- 📦 Image: ${{ steps.meta.outputs.tags[0] }}" >> $GITHUB_STEP_SUMMARY
+          echo "- 🔖 SHA: ${{ github.sha }}" >> $GITHUB_STEP_SUMMARY
+          echo "- ✅ Status: ${{ job.status }}" >> $GITHUB_STEP_SUMMARY
+          echo "- 🔗 URL: ${{ vars.HOMOLOG_URL }}" >> $GITHUB_STEP_SUMMARY
+
+  skip-deployment:
+    name: Skip Deployment (Not Configured)
+    runs-on: ubuntu-latest
+    if: vars.HOMOLOG_DEPLOYMENT_ENABLED != 'true'
+    
+    steps:
+      - name: Skip notification
+        run: |
+          echo "::notice::Homolog deployment is not enabled"
+          echo "Set HOMOLOG_DEPLOYMENT_ENABLED=true in repository variables to enable"
