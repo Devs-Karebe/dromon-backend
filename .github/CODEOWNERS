@@ -1,0 +1,36 @@
+# Code Owners for DROMOS Backend
+# Format: <path pattern> <github username>
+# Multiple owners can be separated by spaces
+
+# Core infrastructure and security
+.github/workflows/ @tech-lead
+src/main/java/dromon/api/backend/core/security/ @tech-lead
+src/main/java/dromon/api/backend/core/jwt/ @tech-lead
+docker-compose.yaml @tech-lead
+Dockerfile @tech-lead
+
+# Domain and business logic
+src/main/java/dromon/api/backend/domain/ @backend-team
+src/main/java/dromon/api/backend/application/ @backend-team
+
+# Infrastructure layer
+src/main/java/dromon/api/backend/infrastructure/ @backend-team
+
+# API layer
+src/main/java/dromon/api/backend/interfaces/ @backend-team
+
+# Database
+src/main/resources/db/migration/ @backend-team @db-admin
+
+# Configuration
+src/main/resources/ @backend-team
+
+# Documentation
+docs/ @tech-lead @backend-team
+README.md @tech-lead
+
+# Tests
+src/test/ @backend-team
+
+# Default fallback for all files
+* @tech-lead @backend-team
